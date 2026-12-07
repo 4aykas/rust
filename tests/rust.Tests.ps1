@@ -7,7 +7,9 @@
 $env:RD_DEPLOY_NO_RUN = '1'
 . (Join-Path $PSScriptRoot '..\rust.ps1')
 Remove-Item Env:\RD_DEPLOY_NO_RUN
-$ErrorActionPreference = 'Continue'   # rust.ps1 sets SilentlyContinue
+# Stop, not Continue: an error inside a Check argument would skip that check and still
+# end with "All passed".
+$ErrorActionPreference = 'Stop'
 
 $script:failed = 0
 function Check([string]$name, [bool]$ok) {
@@ -72,6 +74,60 @@ Check 'version 1.5.0+68'                   ((ConvertTo-RustDeskVersion '1.5.0+68
 Check 'version v1.5.1'                     ((ConvertTo-RustDeskVersion 'v1.5.1') -eq [version]'1.5.1')
 Check 'version garbage is null'            ($null -eq (ConvertTo-RustDeskVersion 'nightly'))
 Check 'old build is lower'                 ((ConvertTo-RustDeskVersion '1.5.0+68') -lt (ConvertTo-RustDeskVersion '1.5.1'))
+
+# ---- Editions ----
+Check 'edition: TEBIN exe'                 ((Get-RustDeskEdition 'TEBIN Remote (RustDesk)') -eq 'tebin')
+Check 'edition: official exe'              ((Get-RustDeskEdition 'RustDesk Remote Desktop') -eq 'official')
+Check 'edition: nothing installed'         ($null -eq (Get-RustDeskEdition ''))
+
+Check 'build from ProductVersion'          ((ConvertTo-RustDeskBuild '1.5.4+12') -eq 12)
+Check 'build from tag'                     ((ConvertTo-RustDeskBuild '1.5.4-tebin.2') -eq 2)
+Check 'no build number is 0'               ((ConvertTo-RustDeskBuild '1.5.4') -eq 0)
+
+$T = 'tebin'; $O = 'official'
+Check 'install: nothing installed'         ((Test-InstallNeeded ''  ''         $T '1.5.4-tebin.1') -eq $true)
+Check 'install: same TEBIN build'          ((Test-InstallNeeded $T  '1.5.4+1'  $T '1.5.4-tebin.1') -eq $false)
+Check 'install: newer TEBIN build'         ((Test-InstallNeeded $T  '1.5.4+1'  $T '1.5.4-tebin.2') -eq $true)
+Check 'install: build 10 is above 9'       ((Test-InstallNeeded $T  '1.5.4+9'  $T '1.5.4-tebin.10') -eq $true)
+Check 'install: newer TEBIN is kept'       ((Test-InstallNeeded $T  '1.5.5+1'  $T '1.5.4-tebin.2') -eq $false)
+Check 'install: official to older TEBIN'   ((Test-InstallNeeded $O  '1.5.5+73' $T '1.5.4-tebin.1') -eq $true)
+Check 'install: TEBIN to official'         ((Test-InstallNeeded $T  '1.5.4+1'  $O '1.5.4') -eq $true)
+Check 'install: same official'             ((Test-InstallNeeded $O  '1.5.4+72' $O '1.5.4') -eq $false)
+Check 'install: newer official'            ((Test-InstallNeeded $O  '1.5.3+71' $O '1.5.4') -eq $true)
+Check 'install: unreadable version'        ((Test-InstallNeeded $O  ''         $O '1.5.4') -eq $true)
+
+Check 'choice 1'                           ((Resolve-EditionChoice '1' $O) -eq $T)
+Check 'choice 2'                           ((Resolve-EditionChoice '2' $T) -eq $O)
+Check 'choice with spaces'                 ((Resolve-EditionChoice ' 1 ' $O) -eq $T)
+Check 'Enter keeps official'               ((Resolve-EditionChoice '' $O) -eq $O)
+Check 'Enter keeps TEBIN'                  ((Resolve-EditionChoice '' $T) -eq $T)
+Check 'Enter on a new PC is TEBIN'         ((Resolve-EditionChoice '' '') -eq $T)
+Check 'choice 3 asks again'                ($null -eq (Resolve-EditionChoice '3' $O))
+Check 'typo asks again'                    ($null -eq (Resolve-EditionChoice 'tebn' $O))
+
+function New-Asset([string]$name) { [pscustomobject]@{ name = $name; browser_download_url = "https://example.org/$name" } }
+$tebinRelease = [pscustomobject]@{ assets = @((New-Asset 'SHA256SUMS.txt'), (New-Asset 'rustdesk-tebin-1.5.4-tebin.1-x86_64.exe')) }
+$officialRelease = [pscustomobject]@{ assets = @(
+    (New-Asset 'rustdesk-1.5.4-aarch64.exe'), (New-Asset 'rustdesk-1.5.4-x86_64.msi'),
+    (New-Asset 'rustdesk-1.5.4-x86-sciter.exe'), (New-Asset 'rustdesk-1.5.4-x86_64.exe')) }
+Check 'asset: TEBIN'                       ((Select-ReleaseAsset $tebinRelease $T) -eq 'https://example.org/rustdesk-tebin-1.5.4-tebin.1-x86_64.exe')
+Check 'asset: official x86_64 exe'         ((Select-ReleaseAsset $officialRelease $O) -eq 'https://example.org/rustdesk-1.5.4-x86_64.exe')
+Check 'asset: no TEBIN exe is null'        ($null -eq (Select-ReleaseAsset $officialRelease $T))
+Check 'asset: empty release is null'       ($null -eq (Select-ReleaseAsset ([pscustomobject]@{ assets = @() }) $T))
+
+$msi   = [pscustomobject]@{ DisplayName = 'RustDesk'; WindowsInstaller = 1 }
+$exe   = [pscustomobject]@{ DisplayName = 'RustDesk' }
+$other = [pscustomobject]@{ DisplayName = 'Other'; WindowsInstaller = 1 }
+Check 'msi: RustDesk MSI found'            ((Test-RustDeskMsi @($other, $msi)) -eq $true)
+Check 'msi: RustDesk exe install'          ((Test-RustDeskMsi @($other, $exe)) -eq $false)
+Check 'msi: nothing installed'             ((Test-RustDeskMsi @()) -eq $false)
+
+Check 'password: Enter keeps'              ((Get-PasswordVerdict '' '' $true) -eq 'keep')
+Check 'password: Enter on a new PC'        ((Get-PasswordVerdict '' '' $false) -eq 'short')
+Check 'password: too short'                ((Get-PasswordVerdict 'seven77' 'seven77' $true) -eq 'short')
+Check 'password: ok'                       ((Get-PasswordVerdict 'longenough' 'longenough' $true) -eq 'ok')
+Check 'password: case differs'             ((Get-PasswordVerdict 'longenough' 'Longenough' $true) -eq 'mismatch')
+Check 'password: double quote'             ((Get-PasswordVerdict 'long"enough' 'long"enough' $true) -eq 'quote')
 
 if ($script:failed) { Write-Host "$script:failed failed" -ForegroundColor Red; exit 1 }
 Write-Host "All passed" -ForegroundColor Green

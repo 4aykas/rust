@@ -109,6 +109,73 @@ function ConvertTo-RustDeskVersion {
     try { return [version]$clean } catch { return $null }
 }
 
+# TEBIN build number: "1.5.4+2" (exe) and "1.5.4-tebin.2" (release tag) -> 2; none -> 0.
+function ConvertTo-RustDeskBuild {
+    param([string]$Text)
+    if ($Text -match '(?:\+|-tebin\.)(\d+)\s*$') { return [int]$Matches[1] }
+    return 0
+}
+
+# 'tebin' or 'official' from the exe's FileDescription; $null when there is no exe.
+function Get-RustDeskEdition {
+    param([string]$FileDescription)
+    if (-not $FileDescription) { return $null }
+    if ($FileDescription -match 'TEBIN') { return 'tebin' }
+    return 'official'
+}
+
+# True when the wanted edition is not installed yet, or only in an older version. Both
+# editions share one folder and service, so another edition is always replaced, even
+# by a lower version number.
+function Test-InstallNeeded {
+    param([string]$InstalledEdition, [string]$InstalledVersion, [string]$WantedEdition, [string]$WantedVersion)
+    if ($InstalledEdition -ne $WantedEdition) { return $true }
+    $have = ConvertTo-RustDeskVersion $InstalledVersion
+    $want = ConvertTo-RustDeskVersion $WantedVersion
+    if (-not $have) { return $true }
+    if (-not $want) { return $false }
+    if ($have -ne $want) { return ($have -lt $want) }
+    # The official build number is not in its release tag, so it cannot be compared.
+    if ($WantedEdition -ne 'tebin') { return $false }
+    return ((ConvertTo-RustDeskBuild $InstalledVersion) -lt (ConvertTo-RustDeskBuild $WantedVersion))
+}
+
+# Answer at the edition prompt -> edition; $null means ask again.
+function Resolve-EditionChoice {
+    param([string]$Answer, [string]$InstalledEdition)
+    switch ($Answer.Trim()) {
+        '1'     { return 'tebin' }
+        '2'     { return 'official' }
+        ''      { if ($InstalledEdition) { return $InstalledEdition } else { return 'tebin' } }
+        default { return $null }
+    }
+}
+
+# Download URL of the x64 installer in a GitHub release; $null when it has none.
+function Select-ReleaseAsset {
+    param($Release, [string]$Edition)
+    $pattern = if ($Edition -eq 'tebin') { '^rustdesk-tebin-.+-x86_64\.exe$' } else { '^rustdesk-[\d.\-]+-x86_64\.exe$' }
+    $asset = $Release.assets | Where-Object { $_.name -match $pattern } | Select-Object -First 1
+    if ($asset) { return $asset.browser_download_url }
+    return $null
+}
+
+# True when RustDesk was installed from its MSI; its exe installer refuses to replace that.
+function Test-RustDeskMsi {
+    param([object[]]$UninstallEntries)
+    return [bool]($UninstallEntries | Where-Object { $_.DisplayName -eq 'RustDesk' -and $_.WindowsInstaller -eq 1 })
+}
+
+# 'keep', 'ok', or what is wrong with the typed password: 'short', 'quote', 'mismatch'.
+function Get-PasswordVerdict {
+    param([string]$First, [string]$Second, [bool]$CanKeep)
+    if ($CanKeep -and $First -eq '') { return 'keep' }
+    if ($First.Length -lt 8) { return 'short' }
+    if ($First.Contains('"')) { return 'quote' }
+    if ($First -cne $Second) { return 'mismatch' }
+    return 'ok'
+}
+
 # ==== Logging / output ====
 function Write-Log {
     param([string]$msg, [string]$lvl = 'INFO')
