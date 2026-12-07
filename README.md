@@ -19,7 +19,7 @@ The script asks for:
 2. **Edition** - `1` TEBIN or `2` official RustDesk. Enter keeps the installed edition; on a
    PC without RustDesk it means TEBIN.
 3. **Access password** for this PC - choose one and store it in the password manager. If
-   RustDesk is already installed, Enter keeps the current password.
+   this PC already has a permanent password, Enter keeps it.
 
 At the end it shows the RustDesk ID, and whether config, password and install succeeded.
 
