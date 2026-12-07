@@ -275,6 +275,32 @@ function Get-InstalledRustDesk {
     return @{ Edition = $edition; Version = "$($info.ProductVersion)".Trim() }
 }
 
+# The service's permanent password as stored (encrypted); '' when there is none.
+function Get-StoredPassword {
+    $path = Join-Path (Split-Path $svcConfig) 'RustDesk.toml'
+    if (-not (Test-Path $path)) { return '' }
+    return "$((Read-RustDeskToml ([IO.File]::ReadAllText($path))).top['password'])"
+}
+
+# Asks until the password is usable; returns '' when the admin keeps the current one.
+function Read-AccessPassword {
+    param([bool]$CanKeep)
+    $prompt = "  Access password for this PC (min 8 chars$(if ($CanKeep) {', Enter = keep the current one'}))"
+    while ($true) {
+        $p1 = ConvertFrom-Secure (Read-Host $prompt -AsSecureString)
+        $p2 = ''
+        if ($p1 -or -not $CanKeep) { $p2 = ConvertFrom-Secure (Read-Host "  Repeat access password" -AsSecureString) }
+        $verdict = Get-PasswordVerdict $p1 $p2 $CanKeep
+        if ($verdict -eq 'ok' -or $verdict -eq 'keep') { return $p1 }
+        $msg = switch ($verdict) {
+            'short' { "Too short." }
+            'quote' { "Double quotes are not supported." }
+            default { "Passwords do not match." }
+        }
+        Show "  $msg" 'Yellow'
+    }
+}
+
 function Test-Admin {
     return ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
         [Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -355,23 +381,9 @@ function Invoke-Deploy {
 
     # ---- Access password, typed by the admin ----
     Write-Host ""
-    $canKeep = [bool]$installed.Edition
-    $prompt = "  Access password for this PC (min 8 chars$(if ($canKeep) {', Enter = keep the current one'}))"
-    while ($true) {
-        $p1 = ConvertFrom-Secure (Read-Host $prompt -AsSecureString)
-        $p2 = ''
-        if ($p1 -or -not $canKeep) { $p2 = ConvertFrom-Secure (Read-Host "  Repeat access password" -AsSecureString) }
-        $verdict = Get-PasswordVerdict $p1 $p2 $canKeep
-        if ($verdict -eq 'ok' -or $verdict -eq 'keep') { break }
-        $msg = switch ($verdict) {
-            'short' { "Too short." }
-            'quote' { "Double quotes are not supported." }
-            default { "Passwords do not match." }
-        }
-        Show "  $msg" 'Yellow'
-    }
-    $keepPassword = $verdict -eq 'keep'
-    $rdPass = $p1; $p1 = $null; $p2 = $null
+    $oldStored = if ($installed.Edition) { Get-StoredPassword } else { '' }
+    $rdPass = Read-AccessPassword ([bool]$oldStored)
+    $keepPassword = -not $rdPass
     Write-Host ""
 
     # ---- Latest version of the chosen edition ----
@@ -506,6 +518,14 @@ function Invoke-Deploy {
     else { Show "  WARNING: Server settings did not persist in the service config." 'Red' }
 
     # ---- Access password ----
+    # The installer can replace the service's password with the one in the installing
+    # account's profile, so "kept" is only true if the stored value is still the same.
+    if ($keepPassword -and (Get-StoredPassword) -cne $oldStored) {
+        Write-Log "Stored password changed during the deploy; asking for a new one." 'WARN'
+        Show "  The current access password could not be kept. Set it again." 'Yellow'
+        $rdPass = Read-AccessPassword $false
+        $keepPassword = $false
+    }
     $passwordOk = $keepPassword
     for ($attempt = 1; $attempt -le 5 -and -not $passwordOk; $attempt++) {
         $out = Invoke-RD @('--password', "`"$rdPass`"")

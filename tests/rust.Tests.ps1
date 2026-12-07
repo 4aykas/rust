@@ -139,7 +139,16 @@ function Test-Admin { $true }
 function Clear-Host { }
 function Show { param([string]$msg, [string]$color) $script:shown += "$msg`n" }
 function Read-Host { param($Prompt, [switch]$AsSecureString)
-    if ($AsSecureString) { return New-Object Security.SecureString }   # token; Enter at the password
+    if ($AsSecureString) {
+        if ($Prompt -match 'token') { return New-Object Security.SecureString }
+        $script:passwordPrompts += $Prompt
+        if (-not $script:secrets.Count) { throw 'asked for a password once too often' }
+        $text, $script:secrets = $script:secrets
+        $script:secrets = @($script:secrets | Where-Object { $null -ne $_ })
+        $secure = New-Object Security.SecureString
+        foreach ($c in "$text".ToCharArray()) { $secure.AppendChar($c) }
+        return $secure
+    }
     $answer, $script:answers = $script:answers
     return $answer
 }
@@ -152,14 +161,26 @@ function Invoke-RestMethod { param($Uri, $Headers, [switch]$UseBasicParsing)
 function Invoke-WebRequest { param($Uri, $OutFile, [switch]$UseBasicParsing) $script:urls += $Uri; throw 'download failed' }
 function Get-ItemProperty { return $script:uninstall }
 function Get-InstalledRustDesk { return $script:present }
-function Invoke-RD { return '123456789' }
+function Invoke-RD { param([string[]]$Arguments)
+    $script:rdCalls += ($Arguments -join ' ')
+    if ($Arguments[0] -eq '--password') { return 'Done!' }
+    return '123456789'
+}
 function Start-Process { throw 'must not start an installer' }
 function Start-RD { throw 'must not touch the service' }
 function Stop-RD { throw 'must not touch the service' }
 
-function Invoke-Case($Answers, $Present, $Release, $Uninstall) {
+# The service's files live in the test folder; $svcPassword holds the permanent password.
+$svcConfig = Join-Path $workDir 'svc\RustDesk2.toml'
+$svcPassword = Join-Path $workDir 'svc\RustDesk.toml'
+New-Item -ItemType Directory (Split-Path $svcConfig) -Force | Out-Null
+function Set-StoredPassword([string]$Value) { [IO.File]::WriteAllText($svcPassword, "enc_id = 'x'`npassword = '$Value'`nsalt = 's'`n") }
+
+function Invoke-Case($Answers, $Present, $Release, $Uninstall, $Secrets = @(''), $Stored = '00stored') {
     $script:answers = @($Answers); $script:present = $Present; $script:apiRelease = $Release
     $script:uninstall = $Uninstall; $script:urls = @(); $script:shown = ''
+    $script:secrets = @($Secrets); $script:passwordPrompts = @(); $script:rdCalls = @()
+    Set-StoredPassword $Stored
     Invoke-Deploy
 }
 $official153 = @{ Edition = 'official'; Version = '1.5.3+71' }
@@ -182,6 +203,37 @@ Check 'flow: MSI stops before download'    ($shown -match 'MSI package' -and $ur
 
 Invoke-Case @('x', '2') $official153 $null @($exe)
 Check 'flow: typo asks again'              ($shown -match 'Type 1 or 2' -and $urls[-1] -eq $editions.official.FallbackUrl)
+
+# No permanent password on the PC: there is nothing to keep, so Enter asks again.
+Invoke-Case '1' $official153 $tebinFull @($exe) @('', '', 'longenough', 'longenough') ''
+Check 'flow: no password, keep not offered' (-not ($passwordPrompts -match 'keep the current'))
+Check 'flow: no password, Enter asks again' ($shown -match 'Too short' -and $secrets.Count -eq 0)
+
+# ---- The part after the install, on an up-to-date PC ----
+# It writes config files: every target must be inside the test folder. Get-CimInstance is
+# stubbed so that the logged-on user's real profile is never found.
+$realAppData = $env:APPDATA
+$env:APPDATA = Join-Path $workDir 'appdata'
+function Get-CimInstance { return $null }
+function Start-Sleep { }
+function Stop-RD { }
+function Start-RD { if ($null -ne $script:passwordAfter) { Set-StoredPassword $script:passwordAfter }; return $true }
+$tebin154 = @{ Edition = 'tebin'; Version = '1.5.4+1' }
+try {
+    $passwordAfter = $null
+    Invoke-Case '1' $tebin154 $tebinFull @($exe)
+    Check 'flow: unchanged password is kept'   ($shown -match 'Password: kept' -and $shown -match 'Deployment complete' -and -not ($rdCalls -match '--password'))
+
+    $passwordAfter = ''
+    Invoke-Case '1' $tebin154 $tebinFull @($exe) @('', 'longenough', 'longenough')
+    Check 'flow: lost password is asked for'   ($rdCalls -contains '--password "longenough"' -and $shown -match 'Password: OK')
+
+    $passwordAfter = '00other'
+    Invoke-Case '1' $tebin154 $tebinFull @($exe) @('', 'longenough', 'longenough')
+    Check 'flow: replaced password is asked for' ($rdCalls -contains '--password "longenough"' -and $shown -match 'Password: OK')
+} finally {
+    $env:APPDATA = $realAppData
+}
 
 Remove-Item $workDir -Recurse -Force
 
