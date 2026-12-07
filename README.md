@@ -16,9 +16,19 @@ the SHA in both `/rust` and `/rust/` lines there and push the site's `release` b
 The script asks for:
 
 1. **Deploy token** - from your IT administrator. It fetches the server settings.
-2. **Access password** for this PC - choose one and store it in the password manager.
+2. **Edition** - `1` TEBIN or `2` official RustDesk. Enter keeps the installed edition; on a
+   PC without RustDesk it means TEBIN.
+3. **Access password** for this PC - choose one and store it in the password manager. If
+   RustDesk is already installed, Enter keeps the current password.
 
-At the end it shows the RustDesk ID, and whether config, password and update succeeded.
+At the end it shows the RustDesk ID, and whether config, password and install succeeded.
+
+Both editions use the same service, folder and settings, so one installs over the other.
+The TEBIN edition comes from the releases of
+[4aykas/rustdesk-tebin](https://github.com/4aykas/rustdesk-tebin). It does not update itself:
+run the script again to update it. If RustDesk was installed from an MSI package, the script
+stops and asks you to uninstall it first, because the exe installer refuses to replace an MSI.
+
 The log is in `%TEMP%\RustDeskDeploy\rustdesk_deploy.log` of the admin who ran it.
 
 Requires Windows PowerShell 4.0 or later (Windows 8.1 / Server 2012 R2 and newer have it

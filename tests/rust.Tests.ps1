@@ -129,5 +129,61 @@ Check 'password: ok'                       ((Get-PasswordVerdict 'longenough' 'l
 Check 'password: case differs'             ((Get-PasswordVerdict 'longenough' 'Longenough' $true) -eq 'mismatch')
 Check 'password: double quote'             ((Get-PasswordVerdict 'long"enough' 'long"enough' $true) -eq 'quote')
 
+# ---- Deploy flow up to the install, with everything outside the script stubbed ----
+# Functions win over cmdlets, so nothing here reaches the network, the service or an
+# installer. Every step after the download throws: a case that gets there has failed.
+$workDir = Join-Path ([IO.Path]::GetTempPath()) 'RustDeskDeployTests'
+$logFile = Join-Path $workDir 'test.log'
+$installTemp = Join-Path $workDir 'setup.exe'
+function Test-Admin { $true }
+function Clear-Host { }
+function Show { param([string]$msg, [string]$color) $script:shown += "$msg`n" }
+function Read-Host { param($Prompt, [switch]$AsSecureString)
+    if ($AsSecureString) { return New-Object Security.SecureString }   # token; Enter at the password
+    $answer, $script:answers = $script:answers
+    return $answer
+}
+function Invoke-RestMethod { param($Uri, $Headers, [switch]$UseBasicParsing)
+    $script:urls += $Uri
+    if ($Uri -match 'rd\.tebin\.pro') { return [pscustomobject]@{ server = 'rd.example.org'; key = 'K' } }
+    if (-not $script:apiRelease) { throw 'API down' }
+    return $script:apiRelease
+}
+function Invoke-WebRequest { param($Uri, $OutFile, [switch]$UseBasicParsing) $script:urls += $Uri; throw 'download failed' }
+function Get-ItemProperty { return $script:uninstall }
+function Get-InstalledRustDesk { return $script:present }
+function Invoke-RD { return '123456789' }
+function Start-Process { throw 'must not start an installer' }
+function Start-RD { throw 'must not touch the service' }
+function Stop-RD { throw 'must not touch the service' }
+
+function Invoke-Case($Answers, $Present, $Release, $Uninstall) {
+    $script:answers = @($Answers); $script:present = $Present; $script:apiRelease = $Release
+    $script:uninstall = $Uninstall; $script:urls = @(); $script:shown = ''
+    Invoke-Deploy
+}
+$official153 = @{ Edition = 'official'; Version = '1.5.3+71' }
+$tebinFull = [pscustomobject]@{ tag_name = '1.5.4-tebin.1'; assets = $tebinRelease.assets }
+$tebinBare = [pscustomobject]@{ tag_name = '1.5.4-tebin.1'; assets = @() }
+
+Invoke-Case '1' $official153 $tebinFull @($exe)
+Check 'flow: TEBIN comes from the fork'    ($urls -contains 'https://example.org/rustdesk-tebin-1.5.4-tebin.1-x86_64.exe')
+Check 'flow: failed download stops'        ($shown -match 'Could not download the TEBIN installer')
+Check 'flow: no official URL for TEBIN'    (-not ($urls -match 'rustdesk/rustdesk/'))
+
+Invoke-Case '1' $official153 $null @($exe)
+Check 'flow: API down uses TEBIN fallback' ($urls[-1] -eq $editions.tebin.FallbackUrl -and -not ($urls -match 'rustdesk/rustdesk/'))
+
+Invoke-Case '1' $official153 $tebinBare @($exe)
+Check 'flow: missing asset stops'          ($shown -match 'has no Windows x64 installer' -and $urls.Count -eq 2)
+
+Invoke-Case '1' $official153 $tebinFull @($msi)
+Check 'flow: MSI stops before download'    ($shown -match 'MSI package' -and $urls.Count -eq 2)
+
+Invoke-Case @('x', '2') $official153 $null @($exe)
+Check 'flow: typo asks again'              ($shown -match 'Type 1 or 2' -and $urls[-1] -eq $editions.official.FallbackUrl)
+
+Remove-Item $workDir -Recurse -Force
+
 if ($script:failed) { Write-Host "$script:failed failed" -ForegroundColor Red; exit 1 }
 Write-Host "All passed" -ForegroundColor Green

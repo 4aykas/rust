@@ -5,7 +5,8 @@
 # or from a local copy:
 #   powershell -ExecutionPolicy Bypass -File rust.ps1
 # Asks for a deploy token (fetches server + key from the TEBIN config service)
-# and for the unattended access password to set on this machine.
+# for the edition (TEBIN or official RustDesk; both use the same service, folder and
+# settings) and for the unattended access password to set on this machine.
 # Keep this file pure ASCII: Windows PowerShell 5.1 reads BOM-less files in the
 # ANSI code page, where some UTF-8 bytes turn into quote characters.
 # ==============================================================================
@@ -27,6 +28,23 @@ $svcConfig   = "C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\RustDesk
 $workDir     = Join-Path $env:TEMP "RustDeskDeploy"
 $logFile     = Join-Path $workDir "rustdesk_deploy.log"
 $installTemp = Join-Path $workDir "rustdesk_setup.exe"
+
+# The fallback is used when the GitHub API does not answer. Each edition only ever
+# comes from its own repository.
+$editions = @{
+    tebin = @{
+        Label           = 'TEBIN'
+        Repo            = '4aykas/rustdesk-tebin'
+        FallbackVersion = '1.5.4-tebin.1'
+        FallbackUrl     = 'https://github.com/4aykas/rustdesk-tebin/releases/download/1.5.4-tebin.1/rustdesk-tebin-1.5.4-tebin.1-x86_64.exe'
+    }
+    official = @{
+        Label           = 'official RustDesk'
+        Repo            = 'rustdesk/rustdesk'
+        FallbackVersion = '1.5.4'
+        FallbackUrl     = 'https://github.com/rustdesk/rustdesk/releases/download/1.5.4/rustdesk-1.5.4-x86_64.exe'
+    }
+}
 
 # ==== Pure helpers (covered by tests\rust.Tests.ps1) ====
 
@@ -235,15 +253,40 @@ function Invoke-RD {
     }
 }
 
+# The RustDesk ID of this PC, or $null.
+function Get-MachineId {
+    param([int]$Attempts = 5)
+    for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
+        $out = Invoke-RD @('--get-id')
+        $line = ($out -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Last 1)
+        if ($line -match '^[A-Za-z0-9_\-]{6,}$') { return $line }
+        Start-Sleep -Seconds 3
+    }
+    return $null
+}
+
+# Edition and version of the installed exe; both empty when there is none.
+function Get-InstalledRustDesk {
+    if (-not (Test-Path $rustdeskExe)) { return @{ Edition = $null; Version = '' } }
+    $info = (Get-Item $rustdeskExe).VersionInfo
+    # An exe without a description still is an installed RustDesk, not an empty PC.
+    $edition = Get-RustDeskEdition $info.FileDescription
+    if (-not $edition) { $edition = 'official' }
+    return @{ Edition = $edition; Version = "$($info.ProductVersion)".Trim() }
+}
+
+function Test-Admin {
+    return ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
 # ==== Main ====
 function Invoke-Deploy {
     # Function scope: applies to the helpers it calls, not to the caller's session.
     $ErrorActionPreference = 'SilentlyContinue'
 
     # #Requires is ignored when the script runs through Invoke-Expression (the README one-liner).
-    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
-        [Security.Principal.WindowsBuiltInRole]::Administrator)
-    if (-not $isAdmin) {
+    if (-not (Test-Admin)) {
         Show "  ERROR: Run PowerShell as Administrator." 'Red'
         return
     }
@@ -290,50 +333,95 @@ function Invoke-Deploy {
     Write-Log "Config received. Server: $rdServer"
     Show "  Token accepted. Server: $rdServer" 'Green'
 
+    # ---- Edition ----
+    $installed = Get-InstalledRustDesk
+    Write-Host ""
+    if ($installed.Edition) {
+        Show "  Installed: $($editions[$installed.Edition].Label) $($installed.Version)" 'Gray'
+        Write-Log "Installed: $($installed.Edition) $($installed.Version)"
+    }
+    Show "  Edition:"
+    Show "    1 - TEBIN"
+    Show "    2 - Official RustDesk"
+    $default = if ((Resolve-EditionChoice '' $installed.Edition) -eq 'tebin') { '1' } else { '2' }
+    $edition = $null
+    while (-not $edition) {
+        $edition = Resolve-EditionChoice (Read-Host "  Choice [$default]") $installed.Edition
+        if (-not $edition) { Show "  Type 1 or 2." 'Yellow' }
+    }
+    $source = $editions[$edition]
+    $switching = [bool]($installed.Edition -and $installed.Edition -ne $edition)
+    Write-Log "Edition chosen: $edition"
+
     # ---- Access password, typed by the admin ----
     Write-Host ""
+    $canKeep = [bool]$installed.Edition
+    $prompt = "  Access password for this PC (min 8 chars$(if ($canKeep) {', Enter = keep the current one'}))"
     while ($true) {
-        $p1 = ConvertFrom-Secure (Read-Host "  Access password for this PC (min 8 chars)" -AsSecureString)
-        $p2 = ConvertFrom-Secure (Read-Host "  Repeat access password" -AsSecureString)
-        if ($p1.Length -lt 8) { Show "  Too short." 'Yellow'; continue }
-        if ($p1 -match '"') { Show "  Double quotes are not supported." 'Yellow'; continue }
-        if ($p1 -cne $p2) { Show "  Passwords do not match." 'Yellow'; continue }
-        break
+        $p1 = ConvertFrom-Secure (Read-Host $prompt -AsSecureString)
+        $p2 = ''
+        if ($p1 -or -not $canKeep) { $p2 = ConvertFrom-Secure (Read-Host "  Repeat access password" -AsSecureString) }
+        $verdict = Get-PasswordVerdict $p1 $p2 $canKeep
+        if ($verdict -eq 'ok' -or $verdict -eq 'keep') { break }
+        $msg = switch ($verdict) {
+            'short' { "Too short." }
+            'quote' { "Double quotes are not supported." }
+            default { "Passwords do not match." }
+        }
+        Show "  $msg" 'Yellow'
     }
+    $keepPassword = $verdict -eq 'keep'
     $rdPass = $p1; $p1 = $null; $p2 = $null
     Write-Host ""
 
-    # ---- Latest RustDesk version ----
-    Show "  Checking latest RustDesk version..." 'Cyan'
+    # ---- Latest version of the chosen edition ----
+    Show "  Checking the latest version ($($source.Label))..." 'Cyan'
     try {
-        $release     = Invoke-RestMethod -Uri "https://api.github.com/repos/rustdesk/rustdesk/releases/latest" -UseBasicParsing -ErrorAction Stop
+        $release     = Invoke-RestMethod -Uri "https://api.github.com/repos/$($source.Repo)/releases/latest" -UseBasicParsing -ErrorAction Stop
         $latestVer   = $release.tag_name -replace '^v', ''
-        $downloadUrl = ($release.assets | Where-Object { $_.name -match "x86_64\.exe$" } | Select-Object -First 1).browser_download_url
-        Write-Log "Latest: v$latestVer"
+        $downloadUrl = Select-ReleaseAsset $release $edition
+        Write-Log "Latest: $latestVer ($($source.Repo))"
     } catch {
-        $latestVer   = "1.5.1"
-        $downloadUrl = "https://github.com/rustdesk/rustdesk/releases/download/1.5.1/rustdesk-1.5.1-x86_64.exe"
-        Show "  GitHub API unavailable, using fallback v$latestVer" 'Yellow'
-        Write-Log "API failed, fallback v$latestVer" 'WARN'
+        $latestVer   = $source.FallbackVersion
+        $downloadUrl = $source.FallbackUrl
+        Show "  GitHub API unavailable, using fallback $latestVer" 'Yellow'
+        Write-Log "API failed, fallback $latestVer" 'WARN'
     }
-    $wantVer = ConvertTo-RustDeskVersion $latestVer
 
-    # ---- Install or update ----
-    $installedVer = $null
-    if (Test-Path $rustdeskExe) {
-        $installedVer = ConvertTo-RustDeskVersion (Get-Item $rustdeskExe).VersionInfo.ProductVersion
-        Write-Log "Installed: v$installedVer"
-    }
+    # ---- Install, update or switch ----
     $installOk = $true
-    if ($installedVer -and $wantVer -and $installedVer -ge $wantVer) {
-        Show "  RustDesk v$installedVer is already up to date." 'Green'
+    $oldId = $null
+    if (-not (Test-InstallNeeded $installed.Edition $installed.Version $edition $latestVer)) {
+        Show "  $($source.Label) $($installed.Version) is already up to date." 'Green'
     } else {
-        Show "  Installing RustDesk v$latestVer..." 'Cyan'
+        if (-not $downloadUrl) {
+            Write-Log "Release $latestVer of $($source.Repo) has no x64 installer." 'ERROR'
+            Show "  ERROR: Release $latestVer has no Windows x64 installer. Nothing deployed." 'Red'
+            return
+        }
+        $uninstallKeys = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                         'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+        if (Test-RustDeskMsi @(Get-ItemProperty $uninstallKeys)) {
+            Write-Log "RustDesk was installed from an MSI; the exe installer refuses to replace it." 'ERROR'
+            Show "  ERROR: RustDesk on this PC was installed from an MSI package." 'Red'
+            Show "  Uninstall RustDesk in Windows settings, then run this script again. Nothing deployed." 'Red'
+            return
+        }
+        if ($switching) {
+            $oldId = Get-MachineId 2
+            Write-Log "Switching $($installed.Edition) -> $edition. ID before: $oldId"
+            $haveVer = ConvertTo-RustDeskVersion $installed.Version
+            $wantVer = ConvertTo-RustDeskVersion $latestVer
+            if ($haveVer -and $wantVer -and $wantVer -lt $haveVer) {
+                Show "  Note: this edition is at $latestVer, lower than the installed $($installed.Version)." 'Yellow'
+            }
+        }
+        Show "  Installing $($source.Label) $latestVer..." 'Cyan'
         try {
             Invoke-WebRequest -Uri $downloadUrl -OutFile $installTemp -UseBasicParsing -ErrorAction Stop
         } catch {
             Write-Log "Installer download failed: $_" 'ERROR'
-            Show "  ERROR: Could not download RustDesk installer." 'Red'
+            Show "  ERROR: Could not download the $($source.Label) installer. Nothing deployed." 'Red'
             return
         }
         $p = Start-Process -FilePath $installTemp -ArgumentList "--silent-install" -PassThru
@@ -341,29 +429,27 @@ function Invoke-Deploy {
         Remove-Item $installTemp -Force -ErrorAction SilentlyContinue
 
         # The 1.5.x installer hands the copy to an elevated cmd and exits before
-        # rustdesk.exe is replaced, so wait for the new version (and the service),
-        # not for the installer process.
-        $nowVer = $null
+        # rustdesk.exe is replaced, so wait for the wanted edition and version (and the
+        # service), not for the installer process.
         $deadline = (Get-Date).AddSeconds(120)
         while ($true) {
-            $nowVer = $null
-            if (Test-Path $rustdeskExe) { $nowVer = ConvertTo-RustDeskVersion (Get-Item $rustdeskExe).VersionInfo.ProductVersion }
-            $updated = $nowVer -and (-not $wantVer -or $nowVer -ge $wantVer)
+            $now = Get-InstalledRustDesk
+            $updated = -not (Test-InstallNeeded $now.Edition $now.Version $edition $latestVer)
             if (($updated -and (Get-Service rustdesk -ErrorAction SilentlyContinue)) -or (Get-Date) -gt $deadline) { break }
             Start-Sleep -Seconds 2
         }
-        if (-not $nowVer) {
+        if (-not $now.Edition) {
             Write-Log "rustdesk.exe not found after install." 'ERROR'
             Show "  ERROR: RustDesk installation failed." 'Red'
             return
         }
-        if ($wantVer -and $nowVer -lt $wantVer) {
-            # An update that failed leaves the old exe in place; do not call that success.
+        if (-not $updated) {
+            # An install that failed leaves the old exe in place; do not call that success.
             $installOk = $false
-            Write-Log "Install did not update: have v$nowVer, wanted v$latestVer." 'ERROR'
-            Show "  WARNING: Update failed, still v$nowVer (wanted v$latestVer). Continuing with config." 'Red'
+            Write-Log "Install did not finish: have $($now.Edition) $($now.Version), wanted $edition $latestVer." 'ERROR'
+            Show "  WARNING: Install failed, still $($editions[$now.Edition].Label) $($now.Version). Continuing with config." 'Red'
         } else {
-            Write-Log "Install complete: v$nowVer"
+            Write-Log "Install complete: $($now.Edition) $($now.Version)"
         }
     }
 
@@ -420,7 +506,7 @@ function Invoke-Deploy {
     else { Show "  WARNING: Server settings did not persist in the service config." 'Red' }
 
     # ---- Access password ----
-    $passwordOk = $false
+    $passwordOk = $keepPassword
     for ($attempt = 1; $attempt -le 5 -and -not $passwordOk; $attempt++) {
         $out = Invoke-RD @('--password', "`"$rdPass`"")
         Write-Log "--password attempt ${attempt}: '$out'"
@@ -432,7 +518,8 @@ function Invoke-Deploy {
         }
     }
     $rdPass = $null
-    if ($passwordOk) { Show "  Access password set." 'Green' }
+    if ($keepPassword) { Show "  Access password kept." 'Green'; Write-Log "Password kept." }
+    elseif ($passwordOk) { Show "  Access password set." 'Green' }
     else { Show "  WARNING: Could not confirm the access password was set." 'Red' }
 
     # Password change must not reset server settings.
@@ -443,25 +530,27 @@ function Invoke-Deploy {
     }
 
     # ---- Machine ID ----
-    $machineId = $null
-    for ($attempt = 1; $attempt -le 5 -and -not $machineId; $attempt++) {
-        $out = Invoke-RD @('--get-id')
-        $line = ($out -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Last 1)
-        if ($line -match '^[A-Za-z0-9_\-]{6,}$') { $machineId = $line } else { Start-Sleep -Seconds 3 }
-    }
+    $machineId = Get-MachineId
     Write-Log "Machine ID: $machineId"
+    $idChanged = [bool]($oldId -and $machineId -and $oldId -ne $machineId)
+    if ($idChanged) {
+        Write-Log "ID changed from $oldId to $machineId." 'WARN'
+        Show "  WARNING: The RustDesk ID changed (was $oldId)." 'Red'
+    }
 
     # ---- Summary ----
-    $allOk = $configOk -and $passwordOk -and $installOk
+    $final = Get-InstalledRustDesk
+    $allOk = $configOk -and $passwordOk -and $installOk -and -not $idChanged
     Write-Host ""
     Show "  --------------------------------" 'DarkGray'
     if ($allOk) { Show "  Deployment complete" 'Green' } else { Show "  Deployment finished with warnings" 'Yellow' }
     Show "  --------------------------------" 'DarkGray'
     Write-Host ""
     Show "  Server  : $rdServer" 'Gray'
-    Show "  Version : $((Get-Item $rustdeskExe).VersionInfo.ProductVersion)$(if (-not $installOk) {' (UPDATE FAILED)'})" 'Gray'
+    Show "  Edition : $($editions[$final.Edition].Label)" 'Gray'
+    Show "  Version : $($final.Version)$(if (-not $installOk) {' (INSTALL FAILED)'})" 'Gray'
     Show "  Config  : $(if ($configOk) {'OK'} else {'NOT APPLIED'})" 'Gray'
-    Show "  Password: $(if ($passwordOk) {'OK'} else {'NOT CONFIRMED'})" 'Gray'
+    Show "  Password: $(if ($keepPassword) {'kept'} elseif ($passwordOk) {'OK'} else {'NOT CONFIRMED'})" 'Gray'
     Write-Host ""
     if ($machineId) {
         Show "  RustDesk ID  >>  $machineId" 'Yellow'
